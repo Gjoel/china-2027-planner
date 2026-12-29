@@ -14,7 +14,7 @@ const KEY=/\.github\.io$/.test(location.hostname)?'china2027-':'';try{cur=localS
 const col={items:()=>items,cities:()=>cities};
 const status=t=>$('save').textContent=t;
 async function write(c,id,v,rec=true){const m=col[c](),old=m.get(id);if(rec)undo.push([[c,id,old]]);v?m.set(id,v):m.delete(id);
-  try{status('Saving');if(db){const r=db.doc(c+'/'+id);v?await r.set(v):await r.delete()}else localStorage[KEY+'plan']=JSON.stringify({items:[...items],cities:[...cities]});status(db?'Saved':'Saved in this browser only')}catch(e){console.error(e);status('Not saved. Check your connection and try again.')}}
+  try{status('Saving');if(db){const r=db.doc(c+'/'+id);v?await r.set(v):await r.delete()}else keep();if(db)status('Saved')}catch(e){console.error(e);status('Not saved. Check your connection and try again.')}}
 function toast(t,u=true){$('toast').hidden=false;$('toast').firstChild.textContent=t;$('toast').lastChild.hidden=!u;clearTimeout(toast.t);toast.t=setTimeout(()=>$('toast').hidden=true,8000)}
 $('toast').lastChild.onclick=async()=>{const b=undo.pop();$('toast').hidden=true;if(b){for(const[c,i,v]of b)await write(c,i,v,false);$('log').textContent='';draw()}};
 // ---- helpers over the plan
@@ -64,7 +64,7 @@ $('psave').onclick=()=>{const a=document.createElement('a');a.href=URL.createObj
 $('pload').onclick=()=>$('pfile').click();$('pfile').onchange=async()=>{const f=$('pfile').files[0];$('pfile').value='';if(!f)return;try{const j=JSON.parse(await f.text()),ok=L=>Array.isArray(L)&&L.every(x=>Array.isArray(x)&&/^[\w-]{1,80}$/.test(x[0])&&x[1]&&typeof x[1]=='object');if(!ok(j.items)||!ok(j.cities))throw 0;
     const I=j.items.filter(([,v])=>cities_.has(v.city)&&['hotel','activity','travel'].includes(v.kind)&&typeof v.name=='string'),C=j.cities.filter(([c,v])=>cities_.has(c)||c=='trip'&&Object.values(v).every(x=>typeof x=='number')||c=='group'&&Array.isArray(v.names)&&v.names.every(x=>typeof x=='string')||c=='done'&&Object.values(v).every(x=>DONE[x])),u=[];
     for(const[c,m,N]of[['items',items,I],['cities',cities,C]]){const s=new Set(N.map(x=>x[0]));for(const[id,v]of[...m]){u.push([c,id,v]);if(!s.has(id))await write(c,id,null,false)}for(const[id,v]of N){if(!m.has(id))u.push([c,id,undefined]);await write(c,id,v,false)}}
-    undo.push(u);$('pmsg').textContent=`Loaded ${I.length} places.`;toast('Plan loaded');go(cur)}catch(e){console.error(e);$('pmsg').textContent='That file is not a saved plan.'}};
+    undo.push(u);$('pmsg').textContent=`Loaded ${I.length} places.`;toast('Plan loaded');go(cities.get(cur)?.start?cur:first()||cur)}catch(e){console.error(e);$('pmsg').textContent='That file is not a saved plan.'}};
 const cities_=new Set(CITIES.map(c=>c.id));
 // ---- the whole trip: order, legs, weather, crowds
 let trip={legs:{},wx:{},hol:[],cost:{}};const SET={people:2,share:2,fly:1615,food:200,local:98,extra:204,buf:10,rate:4.366};
@@ -263,14 +263,64 @@ function bookmark(){
 const BM='javascript:('+bookmark.toString().replace(/\n\s*/g,' ')+')()';
 $('bm').setAttribute('href',BM);$('bm').onclick=e=>{e.preventDefault();$('bmt').textContent='Drag this button up to your bookmarks bar instead of clicking it.'};
 $('bmc').onclick=async()=>{try{await navigator.clipboard.writeText(BM);$('bmt').textContent='Copied. Make a new bookmark and paste this as its address.'}catch{$('bmt').textContent='Copying was blocked. Drag the button to your bookmarks bar instead.'}};
+// ---- plans: kept on this device, and online under a secret key so any device can open them
+const SITE='https://gjoel.github.io/china-2027-planner/',API='https://fbiqmfxxqgykpmnfggxj.supabase.co/rest/v1/rpc/',PUB='sb_publishable_YMke00pYqh6G0OGi3WaPBA_rW4xPNFF';
+const LS={get:(k,d)=>{try{return JSON.parse(localStorage[KEY+k]??'null')??d}catch{return d}},set:(k,v)=>{localStorage[KEY+k]=JSON.stringify(v)}};
+// plans: id -> {name, data:{items,cities}, ver, base (data as last synced), dirty, at}
+let plans={},key='',pid='',netOK=null,syncing=null,again=0,pt;
+const rnd=(n,A='abcdefghijkmnpqrstuvwxyz23456789')=>Array.from(crypto.getRandomValues(new Uint8Array(n)),x=>A[x%A.length]).join('');
+const rpc=async(f,b)=>{const r=await fetch(API+f,{method:'POST',headers:{'Content-Type':'application/json',apikey:PUB},body:JSON.stringify({p_key:key,...b}),signal:AbortSignal.timeout?.(20000)});if(!r.ok)throw Object.assign(Error('sync '+r.status),{status:r.status});const t=await r.text();return t?JSON.parse(t):null};
+const stash=()=>LS.set('plans',plans),pack=()=>({items:[...items],cities:[...cities]});
+const say2=()=>{if(db)return;const d=Object.values(plans).some(p=>p.dirty);status(netOK===false?'Saved on this device. It will go online when you have internet':d||netOK===null?'Saving online':'Saved online')};
+function keep(){const p=plans[pid];if(!p)return;p.data=pack();p.dirty=1;p.at=Date.now();stash();clearTimeout(pt);pt=setTimeout(sync,1200);say2()}
+// three-way merge by place and city: whatever this device changed since the last sync wins, the rest comes from online
+function merge(base,mine,theirs){const o={};for(const k of['items','cities']){const B=new Map(base?.[k]),L=new Map(mine[k]),T=new Map(theirs[k]),J=x=>JSON.stringify(x,(_,v)=>v&&typeof v=='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([x],[y])=>x<y?-1:1)):v);for(const i of new Set([...B.keys(),...L.keys()]))if(J(L.get(i))!==J(B.get(i)))L.has(i)?T.set(i,L.get(i)):T.delete(i);o[k]=[...T]}return o}
+const busy=()=>document.querySelector('dialog[open]:not(#home)')||/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName)||drag||moving;
+function show(){const p=plans[pid];if(!p)return;const n=JSON.stringify(p.data);if(n==JSON.stringify(pack()))return;items=new Map(p.data.items);cities=new Map(p.data.cities);undo=[];$('toast').hidden=true;draw();pins();calc()}
+async function sync(){if(db||!key||!ready)return;if(syncing){again=1;return}syncing=(async()=>{try{
+    const L=await rpc('trip_list'),S=new Map(L.map(x=>[x.id,x]));netOK=true;let ch=0;
+    for(const x of L){const p=plans[x.id];if(x.deleted){if(p&&!p.dirty){if(x.id==pid){pid='';home();toast('That plan was deleted on another device',false)}delete plans[x.id];ch=1}else if(p){// changed here after being deleted elsewhere: keep it as a new plan
+          const id=rnd(16);plans[id]={...p,ver:0,base:null,dirty:1};delete plans[x.id];if(pid==x.id)pid=id;ch=1}continue}
+      if(p&&p.ver==x.version)continue;if(p&&x.id==pid&&!p.dirty&&busy()){again=2;continue}const g=await rpc('trip_get',{p_id:x.id});if(!g||g.deleted)continue;const c=plans[x.id];
+      plans[x.id]=c?.dirty?{...c,name:c.name!=c.bname?c.name:g.name,bname:g.name,data:merge(c.base,c.data,g.data),base:g.data,ver:g.version}:{name:g.name,bname:g.name,data:g.data,base:g.data,ver:g.version,dirty:0,at:Date.parse(x.updated_at)};ch=1;if(x.id==pid&&!busy())show()}
+    for(const[id,p]of Object.entries(plans)){if(p.ver&&!S.has(id)){p.ver=0;p.dirty=1}if(!p.dirty)continue;const sent=JSON.stringify(p.data),nm=p.name,r=await rpc('trip_save',{p_id:id,p_name:nm,p_data:JSON.parse(sent),p_base:p.ver});const c=plans[id];if(!c)continue;
+      if(r.ok){c.ver=r.version;c.base=JSON.parse(sent);c.bname=nm;if(JSON.stringify(c.data)==sent&&c.name==nm)c.dirty=0;else again=1}else again=1;ch=1}
+    if(ch){stash();if($('home').open)listPlans()}}catch(e){console.warn(e);netOK=e.status>=400&&e.status<500?null:false;if(netOK===null)status('Saved on this device only. Online saving was refused')}
+  finally{syncing=null;if(netOK!==null)say2();const g=again;again=0;if(g==1&&netOK)setTimeout(sync,400)}})();return syncing}
+const setKey=k=>{key=k;localStorage[KEY+'secret']=k},link=()=>SITE+'#k='+key,keyIn=s=>(String(s).match(/(?:#|&|^)k=([A-Za-z0-9_-]{32,64})/)||String(s).trim().match(/^([A-Za-z0-9_-]{32,64})$/)||[])[1];
+const first=()=>CITIES.filter(c=>cities.get(c.id)?.start).sort((x,y)=>cities.get(x.id).start.localeCompare(cities.get(y.id).start))[0]?.id;
+async function openPlan(id){const p=plans[id];if(!p)return;const same=pid==id;pid=id;try{sessionStorage[KEY+'open']=id}catch{}$('home').close();$('pn').textContent=p.name;document.title=p.name+' · China trip planner';if(same)return;items=new Map(p.data.items);cities=new Map(p.data.cities);undo=[];$('toast').hidden=true;$('log').textContent='';fixed=0;await repair();go(cities.get(cur)?.start?cur:first()||'beijing');say2()}
+const lines_=p=>{const C=p.data.cities.filter(([c,v])=>cities_.has(c)&&v.start&&v.end).sort((x,y)=>x[1].start.localeCompare(y[1].start));return C.length?`${fmt(C[0][1].start,{day:'numeric',month:'short',year:'numeric'})} to ${fmt(C.at(-1)[1].end,{day:'numeric',month:'short',year:'numeric'})}. ${C.map(([c])=>cn(c)).join(', ')}.`:'No dates yet.'};
+function listPlans(){const L=Object.entries(plans).sort((x,y)=>(y[1].at||0)-(x[1].at||0));$('plist').innerHTML=L.map(([id,p])=>`<div class="pl" data-p="${esc(id)}"><button class="po"><b>${esc(p.name)}</b><span>${esc(lines_(p))}</span></button><div class="acts"><button class="lk" data-a="ren">Rename</button><button class="lk" data-a="dup">Duplicate</button><button class="lk" data-a="del">Delete</button></div></div>`).join('')||'<p class="empty">No plans yet. Make your first one below.</p>';$('hcl').hidden=!pid;$('plk').hidden=!key||!L.length}
+function home(){listPlans();$('newf').hidden=!!Object.keys(plans).length;$('newb').hidden=!$('newf').hidden;if(!$('home').open)$('home').showModal();sync()}
+$('home').oncancel=e=>{if(!pid)e.preventDefault()};$('hcl').onclick=()=>$('home').close();$('hb').onclick=home;
+let del=null;$('plist').onclick=async e=>{const c=e.target.closest('[data-p]'),b=e.target.closest('button');if(!c||!b)return;const id=c.dataset.p,p=plans[id],A=b.dataset.a;if(!A)return openPlan(id);
+  if(A=='ren'){const n=prompt('Name of the plan',p.name)?.trim().slice(0,80);if(n){p.name=n;p.dirty=1;if(id==pid)$('pn').textContent=n}}
+  if(A=='dup')plans[rnd(16)]={name:('Copy of '+p.name).slice(0,80),data:JSON.parse(JSON.stringify(p.data)),ver:0,dirty:1,at:Date.now()};
+  if(A=='del'){if(!confirm(`Delete "${p.name}" from all your devices?`))return;if(p.ver)try{await rpc('trip_delete',{p_id:id,p_deleted:true})}catch{return $('hmsg').textContent='Deleting needs internet. Try again when you are online.'}delete plans[id];if(id==pid)pid=''}
+  stash();listPlans();sync()};
+// new plan: tap cities in the order you will visit them
+let pick2=[];const drawPick=()=>{$('nc').innerHTML=CITIES.map(c=>{const i=pick2.findIndex(x=>x.c==c.id);return`<button type="button" data-c="${c.id}" aria-pressed="${i>=0}">${i>=0?i+1+'. ':''}${esc(c.n)}</button>`}).join('');$('nn').innerHTML=pick2.map((x,i)=>`<label>${esc(cn(x.c))}, nights<input type="number" min="1" max="60" inputmode="numeric" data-i="${i}" value="${x.n}"></label>`).join('')};
+$('nc').onclick=e=>{const c=e.target.closest('[data-c]')?.dataset.c;if(!c)return;const i=pick2.findIndex(x=>x.c==c);i>=0?pick2.splice(i,1):pick2.push({c,n:3});drawPick()};$('nn').oninput=e=>{const i=e.target.dataset.i;if(i)pick2[i].n=Math.min(60,Math.max(1,Math.round(+e.target.value)||1))};
+$('newb').onclick=()=>{$('newf').hidden=false;$('newb').hidden=true;$('nname').focus()};
+$('newf').onsubmit=e=>{e.preventDefault();let s=$('nstart').value;const C=[];if(s)for(const x of pick2){const n=plus(s,x.n);C.push([x.c,{start:s,end:n}]);s=n}if(pick2.length&&!s)return $('hmsg').textContent='Pick the first day so your cities get dates.';$('hmsg').textContent='';if(!key)setKey(rnd(40));const id=rnd(16);if(pick2[0]){cur=pick2[0].c}plans[id]={name:$('nname').value.trim().slice(0,80)||'My trip',data:{items:[],cities:C},ver:0,dirty:1,at:Date.now()};stash();$('newf').reset();pick2=[];drawPick();openPlan(id);sync()};
+$('kcopy').onclick=async()=>{try{await navigator.clipboard.writeText(link());$('hmsg').textContent='Copied. Send it to yourself, and open it on your other device.'}catch{prompt('Copy your private link',link())}};
+$('kqr').onclick=()=>{const b=$('qr');b.hidden=!b.hidden;if(!b.hidden){const c=qrcode(0,'M');c.addData(link());c.make();b.innerHTML=c.createSvgTag({cellSize:5,margin:20,scalable:true})+'<p>Scan this with your phone camera.</p>'}};
+// joining another device: its plans arrive, and plans already here are added to them
+async function join(k){if(k==key)return;for(const[id,p]of Object.entries(plans)){delete plans[id];plans[rnd(16)]={...p,ver:0,base:null,dirty:1}}setKey(k);pid='';stash();await sync()}
+$('kopen').onsubmit=async e=>{e.preventDefault();const k=keyIn($('kin').value);if(!k)return $('hmsg').textContent='That does not look like a private link. Copy the whole link from your other device.';$('hmsg').textContent='Opening your plans';await join(k);$('kin').value='';listPlans();$('hmsg').textContent=netOK?Object.keys(plans).length?'Your plans are here.':'That link has no plans yet.':'Could not reach your plans. Check your internet and try again.';if(Object.keys(plans).length)$('newf').hidden=!($('newb').hidden=false)};
+async function startPlans(){key=keyIn(localStorage[KEY+'secret']||'')||'';plans=LS.get('plans',{});const old=LS.get('plan',null);if(old?.items&&!localStorage[KEY+'moved']){if(old.items.length||old.cities.length)plans[rnd(16)]={name:'China 2027',data:{items:old.items,cities:old.cities},ver:0,dirty:1,at:Date.now()};localStorage[KEY+'moved']='1'}
+  if(!key&&Object.keys(plans).length)setKey(rnd(40));stash();ready=1;drawPick();$('hb').hidden=false;const k=keyIn(location.hash);if(k){history.replaceState(null,'',location.pathname+location.search);if(k!=key){status('Opening your plans');const had=Object.keys(plans).length;await join(k);if(!netOK)$('hmsg').textContent='Could not reach your plans yet. They will appear here when you have internet.';else if(had)$('hmsg').textContent='Plans that were already on this device have been added too.'}}
+  let o='';try{o=sessionStorage[KEY+'open']}catch{}status('');if(plans[o])await openPlan(o);else home();sync();
+  addEventListener('online',sync);addEventListener('focus',sync);document.addEventListener('visibilitychange',()=>document.hidden?plans[pid]?.dirty&&sync():sync());setInterval(()=>{if(!document.hidden)sync()},30000)}
 // ---- start
-self.planner={todo,names,budget,order,leg,weather,crowds,each,priceOf,takePrices,wanted,go,parse,match,cityAt,BM,get M(){return M},get items(){return items},get cities(){return cities}};
+self.planner={sync,merge,get plans(){return plans},get key(){return key},get pid(){return pid},todo,names,budget,order,leg,weather,crowds,each,priceOf,takePrices,wanted,go,parse,match,cityAt,BM,get M(){return M},get items(){return items},get cities(){return cities}};
 claude_hot:{const h=self.claude?.hot;h?.snapshot?.(()=>({p:$('paste').value,cur}));h?.ready?.(d=>{if(d?.p&&!$('paste').value)$('paste').value=d.p})}
 if('serviceWorker'in navigator&&/(\.github\.io|^localhost|^127\.0\.0\.1)$/.test(location.hostname))navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>{$('off').hidden=false}).catch(console.warn);
 const boot=()=>{if(ready)return draw();ready=1;repair().then(()=>go(cur))};
 (async()=>{const J=f=>fetch('data/'+f+'.json').then(r=>r.json()).catch(()=>({})),[kn,ho,nm,pr,tp]=await Promise.all([J('known'),J('hotels'),J('names'),J('prices'),J('trip')]);trip={...trip,...tp};ZH=tp.zh||{};known=kn;ship={g:pr.g||{},x:pr.x||{}};for(const[i,v]of Object.entries(ho))known['h'+i]={c:v[0],k:'hotel',n:v[1],x:v[2],y:v[3],b:v[2]?1:2};F.load({known,landmarks:nm.landmarks||[],places:nm.places||[],stations:nm.stations||[]});
   const slow=setTimeout(()=>{if(!ready){status('Your saved plan is taking a while to load');boot()}},10000);
   const use=n=>self.claude?.use?self.claude.use(n).catch(()=>null):Promise.resolve(null);use('sample').then(s=>sample=s);db=await use('db');
-  if(!db){try{const p=JSON.parse(localStorage[KEY+'plan']||'{}');items=new Map(p.items);cities=new Map(p.cities)}catch{}clearTimeout(slow);status('Saved in this browser only');return boot()}
+  if(!db){clearTimeout(slow);return startPlans()}
   let got=0;for(const c of['cities','items'])db.collection(c).onSnapshot(s=>{const m=new Map(s.docs.map(d=>[d.id,{...d.data()}]));const same=JSON.stringify([...m].sort())==JSON.stringify([...col[c]()].sort());c=='items'?items=m:cities=m;got|=c=='items'?1:2;if(got==3){if(!ready){clearTimeout(slow);status('Saved')}if(!same||!ready)boot()}},e=>{console.error(e);clearTimeout(slow);status('Could not load your saved plan. Reload to try again.');boot()})})();
 }
